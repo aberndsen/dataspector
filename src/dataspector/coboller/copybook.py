@@ -14,6 +14,7 @@ import pandera.pandas as pa
 from loguru import logger
 
 from dataspector._reporting import chunks_to_dataframe, export_chunks
+from dataspector.coboller._vectorized import decode_chunk_vectorized
 from dataspector.coboller.codecs import (
     bit_unpack,
     comp3_unpack,
@@ -683,62 +684,119 @@ class Copybook:
             detected_ending,
         )
 
-        def _decode_item(rf: ResolvedItem, raw_rec: bytes) -> Any:
-            raw_slice = raw_rec[rf.offset : rf.offset + rf.byte_length]
-            try:
-                return rf.field.decode_bytes(
-                    raw_slice,
-                    encoding=resolved_encoding,
-                    float_format=float_format,
-                    byteorder=byteorder,
-                    as_decimal=as_decimal,
-                    convert_compressed=convert_compressed,
-                    drop_converters=drop_converters,
-                    dbcs_encoding=dbcs_encoding,
-                    decimal_comma=resolved_decimal_comma,
-                )
-            except ValueError:
-                if rf.is_redefines:
-                    return None
-                raise
+        def _decode_chunk(chunk_buf: bytes | bytearray, n_rows: int) -> pd.DataFrame:
+            """Decode a contiguous chunk buffer of fixed-length records.
 
-        def _parse_record(raw_rec: bytes) -> list[Any]:
-            if len(raw_rec) < rec_len:
-                raw_rec = raw_rec + pad_byte * (rec_len - len(raw_rec))
-            return [_decode_item(rf, raw_rec) for rf in resolved]
+            Parameters
+            ----------
+            chunk_buf
+                Raw bytes containing *n_rows* contiguous records of length ``rec_len``.
+            n_rows
+                Number of records in *chunk_buf*.
 
-        rows: list[list[Any]] = []
+            Returns
+            -------
+            pandas.DataFrame
+                Decoded record chunk.
+            """
+            return decode_chunk_vectorized(
+                chunk_buf,
+                n_rows=n_rows,
+                rec_len=rec_len,
+                resolved=resolved,
+                col_names=col_names,
+                encoding=resolved_encoding,
+                float_format=float_format,
+                byteorder=byteorder,
+                as_decimal=as_decimal,
+                convert_compressed=convert_compressed,
+                drop_converters=drop_converters,
+                dbcs_encoding=dbcs_encoding,
+                decimal_comma=resolved_decimal_comma,
+            )
+
         with datpath.open("rb") as fh:
             if detected_ending == "none":
+                bytes_per_chunk = rec_len * max(chunksize, 1)
                 while True:
-                    block = fh.read(rec_len)
+                    block = fh.read(bytes_per_chunk)
                     if not block:
                         break
-                    if len(block) < rec_len:
+                    rem = len(block) % rec_len
+                    if rem != 0:
                         logger.warning(
                             "Truncated trailing COBOL record: expected {} bytes, got {}.",
                             rec_len,
-                            len(block),
+                            rem,
                         )
-                    rows.append(_parse_record(block))
-                    if len(rows) >= chunksize:
-                        yield pd.DataFrame(rows, columns=col_names)
-                        rows = []
+                        block = block + pad_byte * (rec_len - rem)
+                    n_rows = len(block) // rec_len
+                    yield _decode_chunk(block, n_rows)
             else:
                 terminator = b"\r\n" if detected_ending == "crlf" else b"\n"
+                chunk_buf = bytearray()
+                n_rows = 0
                 for line in fh:
                     stripped = line.removesuffix(terminator)
                     if detected_ending == "crlf":
                         stripped = stripped.removesuffix(b"\n")
                     if not stripped:
                         continue
-                    rows.append(_parse_record(stripped))
-                    if len(rows) >= chunksize:
-                        yield pd.DataFrame(rows, columns=col_names)
-                        rows = []
+                    if len(stripped) < rec_len:
+                        chunk_buf.extend(stripped)
+                        chunk_buf.extend(pad_byte * (rec_len - len(stripped)))
+                    elif len(stripped) > rec_len:
+                        chunk_buf.extend(stripped[:rec_len])
+                    else:
+                        chunk_buf.extend(stripped)
+                    n_rows += 1
+                    if n_rows >= chunksize:
+                        yield _decode_chunk(chunk_buf, n_rows)
+                        chunk_buf.clear()
+                        n_rows = 0
+                if n_rows > 0:
+                    yield _decode_chunk(chunk_buf, n_rows)
 
-        if rows:
-            yield pd.DataFrame(rows, columns=col_names)
+    def count_records(
+        self,
+        datfile: str | pathlib.Path,
+        line_ending: Literal["auto", "none", "lf", "crlf"] = "auto",
+    ) -> int:
+        """Count records in *datfile* without decoding field values.
+
+        Uses ``O(1)`` file-size division for fixed-length binary records
+        (``line_ending='none'``) and fast buffered newline scanning for
+        line-delimited files.
+
+        Parameters
+        ----------
+        datfile
+            Path to the raw COBOL data file.
+        line_ending
+            Record delimiter mode (``'auto'``, ``'none'``, ``'lf'``, or ``'crlf'``).
+
+        Returns
+        -------
+        int
+            Number of records in *datfile*.
+        """
+        datpath = pathlib.Path(datfile)
+        rec_len = self.record_length
+        if rec_len <= 0 or not datpath.exists():
+            return 0
+        file_size = datpath.stat().st_size
+        if file_size == 0:
+            return 0
+        detected = self._detect_line_ending(datpath, rec_len, line_ending)
+        if detected == "none":
+            return (file_size + rec_len - 1) // rec_len
+
+        count = 0
+        with datpath.open("rb") as fh:
+            for line in fh:
+                if line.rstrip(b"\r\n"):
+                    count += 1
+        return count
 
     def _detect_line_ending(
         self,

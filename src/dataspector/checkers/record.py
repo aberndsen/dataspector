@@ -193,8 +193,11 @@ def record_field_contains(
     if field not in data:
         return CheckOutcome(passed=False, notes=missing_field_note(field, data), kwargs=kwargs)
 
-    if value in data[field].unique():
-        return CheckOutcome(passed=True, kwargs=kwargs)
+    col = data[field]
+    if not col.empty:
+        arr = col.to_numpy(copy=False)
+        if bool((arr == value).any()):
+            return CheckOutcome(passed=True, kwargs=kwargs)
     if _last_chunk:
         return CheckOutcome(
             passed=False,
@@ -479,10 +482,20 @@ def record_field_is_unique(
         notes = missing_field_note(field, data)
     else:
         col = data[field]
-        dups_within = set(col[col.duplicated()].tolist())
-        dups_across = set(col[col.isin(seen)].tolist())
+        chunk_vals = col.tolist()
+        dups_within = set(col[col.duplicated()].tolist()) if not col.is_unique else set()
+        if not seen:
+            seen.update(chunk_vals)
+            dups_across: set[Any] = set()
+        else:
+            chunk_set = set(chunk_vals)
+            if seen.isdisjoint(chunk_set):
+                seen.update(chunk_set)
+                dups_across = set()
+            else:
+                dups_across = seen.intersection(chunk_set)
+                seen.update(chunk_set)
         dups = sorted(dups_within | dups_across, key=str)
-        seen.update(col.tolist())
 
         if dups:
             passed = False
