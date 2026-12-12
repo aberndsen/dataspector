@@ -189,34 +189,35 @@ def check_series_between(
     if series.empty:
         return (True, None) if last_chunk else (None, None)
 
-    null_mask = series.isna()
-    if not allow_null and bool(null_mask.any()):
-        bad_lines = truncate_lines(series.index[null_mask].tolist())
-        return False, f"Found null/NaN value(s) at line(s) {bad_lines}"
-
-    non_null = series.dropna()
-    if non_null.empty:
-        return (True, None) if last_chunk else (None, None)
-
-    if include_bounds:
-        outside = (non_null < lower) | (non_null > upper)
+    has_nulls = bool(series.hasnans)
+    if has_nulls:
+        null_mask = series.isna()
+        if not allow_null and bool(null_mask.any()):
+            bad_lines = truncate_lines(series.index[null_mask].tolist())
+            return False, f"Found null/NaN value(s) at line(s) {bad_lines}"
+        target = series.dropna()
+        if target.empty:
+            return (True, None) if last_chunk else (None, None)
     else:
-        outside = (non_null <= lower) | (non_null >= upper)
+        target = series
+
+    arr = target.to_numpy(copy=False)
+    outside = (arr < lower) | (arr > upper) if include_bounds else (arr <= lower) | (arr >= upper)
 
     if bool(outside.any()):
-        minv = non_null.min()
-        maxv = non_null.max()
+        minv = target.min()
+        maxv = target.max()
         below = minv < lower if include_bounds else minv <= lower
         above = maxv > upper if include_bounds else maxv >= upper
         if below and above:
             note = (
                 f"Found (min, max) values: ({minv}, {maxv}) "
-                f"at lines ({non_null.idxmin()}, {non_null.idxmax()})"
+                f"at lines ({target.idxmin()}, {target.idxmax()})"
             )
         elif below:
-            note = f"Found value of {minv}, below constraint {lower} at line {non_null.idxmin()}"
+            note = f"Found value of {minv}, below constraint {lower} at line {target.idxmin()}"
         else:
-            note = f"Found value of {maxv}, above constraint {upper} at line {non_null.idxmax()}"
+            note = f"Found value of {maxv}, above constraint {upper} at line {target.idxmax()}"
         return False, note
 
     return (True, None) if last_chunk else (None, None)

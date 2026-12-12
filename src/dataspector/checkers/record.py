@@ -6,6 +6,7 @@ import pathlib
 from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pandera.pandas as pa
 from pandera.errors import SchemaError, SchemaErrors
@@ -193,8 +194,15 @@ def record_field_contains(
     if field not in data:
         return CheckOutcome(passed=False, notes=missing_field_note(field, data), kwargs=kwargs)
 
-    if value in data[field].unique():
-        return CheckOutcome(passed=True, kwargs=kwargs)
+    col = data[field]
+    if not col.empty:
+        matched = (
+            bool(np.any(col.to_numpy(copy=False) == value))
+            if isinstance(col.dtype, np.dtype)
+            else bool((col == value).any())
+        )
+        if matched:
+            return CheckOutcome(passed=True, kwargs=kwargs)
     if _last_chunk:
         return CheckOutcome(
             passed=False,
@@ -479,10 +487,15 @@ def record_field_is_unique(
         notes = missing_field_note(field, data)
     else:
         col = data[field]
-        dups_within = set(col[col.duplicated()].tolist())
-        dups_across = set(col[col.isin(seen)].tolist())
+        dups_within = set(col[col.duplicated()].tolist()) if not col.is_unique else set()
+        if seen:
+            chunk_set = set(col.tolist())
+            dups_across = set() if seen.isdisjoint(chunk_set) else seen.intersection(chunk_set)
+            seen.update(chunk_set)
+        else:
+            seen.update(col.tolist())
+            dups_across = set()
         dups = sorted(dups_within | dups_across, key=str)
-        seen.update(col.tolist())
 
         if dups:
             passed = False

@@ -280,10 +280,13 @@ class GenericData:
                 df = pd.read_sql_query(qry, self.engine)
                 if not df.empty:
                     nrecords = int(df["Nrecords"].iloc[0])
+            elif isinstance(self.path, coboller.Copybook) and isinstance(self.engine, pathlib.Path):
+                line_ending = (self.reader_options or {}).get("line_ending", "auto")
+                nrecords = self.path.count_records(self.engine, line_ending=line_ending)
             elif isinstance(self.path, coboller.Copybook) or (
                 isinstance(self.path, pathlib.Path) and self.path.exists()
             ):
-                for chunk in self.yield_data():
+                for chunk in self.yield_data(chunksize=50_000):
                     nrecords += len(chunk)
             else:
                 raise NotImplementedError(
@@ -648,7 +651,7 @@ class CheckeredHistory:
             )
         return self._rlc
 
-    def apply_record_level_checks(self, chunksize: int = 500) -> None:
+    def apply_record_level_checks(self, chunksize: int = 50_000) -> None:
         """Stream records from the source and execute all pending record-level checks.
 
         Parameters
