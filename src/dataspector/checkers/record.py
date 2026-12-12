@@ -287,7 +287,8 @@ def record_field_contains_only(
     found_set = (
         _found if isinstance(_found, set) else (set(_found) if _found is not None else set())
     )
-    allowed = set(values)
+    allow_null = any(v is None or (isinstance(v, float) and pd.isna(v)) for v in values)
+    allowed = {v for v in values if not (v is None or (isinstance(v, float) and pd.isna(v)))}
     passed: bool | None = None
     notes: str | None = None
 
@@ -295,17 +296,25 @@ def record_field_contains_only(
         passed = False
         notes = missing_field_note(field, data)
     else:
-        found_set.update(data[field].unique().tolist())
-        extra_vals = [v for v in found_set if v not in allowed]
-        if extra_vals:
+        col = data[field]
+        null_mask = col.isna()
+        if not allow_null and bool(null_mask.any()):
             passed = False
-            bad_lines = data.index[data[field].isin(extra_vals)].tolist()
-            notes = (
-                f"Found the following extra values: {extra_vals} "
-                f"at line(s) {truncate_lines(bad_lines)}"
-            )
-        elif _last_chunk:
-            passed = True
+            bad_lines = data.index[null_mask].tolist()
+            notes = f"Found unexpected null value(s) at line(s) {truncate_lines(bad_lines)}"
+        else:
+            non_null_unique = col.dropna().unique().tolist()
+            found_set.update(non_null_unique)
+            extra_vals = [v for v in found_set if v not in allowed]
+            if extra_vals:
+                passed = False
+                bad_lines = data.index[col.isin(extra_vals)].tolist()
+                notes = (
+                    f"Found the following extra values: {extra_vals} "
+                    f"at line(s) {truncate_lines(bad_lines)}"
+                )
+            elif _last_chunk:
+                passed = True
 
     return CheckOutcome(
         passed=passed,
@@ -320,6 +329,7 @@ def record_field_date_between(
     field: str,
     constraint: str | Sequence[Any],
     include_bounds: bool = False,
+    allow_null: bool = True,
     _last_chunk: bool = True,
 ) -> CheckOutcome:
     """Check that all date values in *field* lie within *constraint*.
@@ -335,6 +345,8 @@ def record_field_date_between(
         (e.g. ``'[January 2015, 2018-01-01]'`` or ``(2015, 2018)``).
     include_bounds
         Use inclusive bounds when ``True``, strict otherwise.
+    allow_null
+        Allow null/NaT values without failing when ``True`` (default ``False``).
     _last_chunk
         ``True`` on the final chunk.
 
@@ -350,13 +362,19 @@ def record_field_date_between(
         return CheckOutcome(
             passed=False,
             notes=f"Cannot convert {constraint} to dates. Stopping this check.",
-            kwargs={"field": field, "constraint": constraint, "include_bounds": include_bounds},
+            kwargs={
+                "field": field,
+                "constraint": constraint,
+                "include_bounds": include_bounds,
+                "allow_null": allow_null,
+            },
         )
 
     kwargs: dict[str, Any] = {
         "field": field,
         "constraint": bounds,
         "include_bounds": include_bounds,
+        "allow_null": allow_null,
     }
     if field not in data:
         return CheckOutcome(
@@ -383,12 +401,18 @@ def record_field_date_between(
         bounds[1],
         include_bounds=include_bounds,
         last_chunk=_last_chunk,
+        allow_null=allow_null,
     )
     return CheckOutcome(passed=passed, notes=notes, kwargs=kwargs)
 
 
-def record_field_is_numeric(data: pd.DataFrame, field: str) -> CheckOutcome:
-    """Check that column *field* has a numeric pandas dtype.
+@requires_all_data
+def record_field_is_numeric(
+    data: pd.DataFrame,
+    field: str,
+    _last_chunk: bool = True,
+) -> CheckOutcome:
+    """Check that column *field* has a numeric pandas dtype across all streamed chunks.
 
     Parameters
     ----------
@@ -396,19 +420,29 @@ def record_field_is_numeric(data: pd.DataFrame, field: str) -> CheckOutcome:
         Chunk of records.
     field
         Target column name.
+    _last_chunk
+        ``True`` on the final chunk.
 
     Returns
     -------
     CheckOutcome
-        Outcome detailing actual dtype on failure.
+        ``False`` immediately on non-numeric chunks; ``None`` while streaming; ``True`` at end.
     """
     kwargs: dict[str, Any] = {"field": field}
     if field not in data:
         return CheckOutcome(passed=False, notes=missing_field_note(field, data), kwargs=kwargs)
 
+    if data.empty:
+        return CheckOutcome(passed=True if _last_chunk else None, kwargs=kwargs)
+
     is_num = bool(pd.api.types.is_numeric_dtype(data[field]))
-    notes = None if is_num else f"{field} data type: {data[field].dtype}"
-    return CheckOutcome(passed=is_num, notes=notes, kwargs=kwargs)
+    if not is_num:
+        return CheckOutcome(
+            passed=False,
+            notes=f"{field} data type: {data[field].dtype}",
+            kwargs=kwargs,
+        )
+    return CheckOutcome(passed=True if _last_chunk else None, kwargs=kwargs)
 
 
 @requires_all_data
@@ -502,6 +536,7 @@ def record_field_numeric_value_between(
     field: str,
     constraint: str | Sequence[float | int | str],
     include_bounds: bool = False,
+    allow_null: bool = True,
     _last_chunk: bool = True,
 ) -> CheckOutcome:
     """Check that all numeric values in *field* lie within *constraint*.
@@ -516,6 +551,8 @@ def record_field_numeric_value_between(
         Lower and upper bounds as a 2-sequence or string (e.g. ``'(0.1, 100)'``).
     include_bounds
         Use inclusive ``<=``/``>=`` bounds when ``True``, strict otherwise.
+    allow_null
+        Allow null/NaN values without failing when ``True`` (default ``False``).
     _last_chunk
         ``True`` on the final chunk.
 
@@ -531,13 +568,19 @@ def record_field_numeric_value_between(
         return CheckOutcome(
             passed=False,
             notes=f"Cannot convert {constraint} to numeric bounds. Stopping this check.",
-            kwargs={"field": field, "constraint": constraint, "include_bounds": include_bounds},
+            kwargs={
+                "field": field,
+                "constraint": constraint,
+                "include_bounds": include_bounds,
+                "allow_null": allow_null,
+            },
         )
 
     kwargs: dict[str, Any] = {
         "field": field,
         "constraint": bounds,
         "include_bounds": include_bounds,
+        "allow_null": allow_null,
     }
     if field not in data:
         return CheckOutcome(
@@ -546,12 +589,24 @@ def record_field_numeric_value_between(
             kwargs=kwargs,
         )
 
+    series = data[field]
+    if not data.empty and not pd.api.types.is_numeric_dtype(series):
+        try:
+            series = pd.to_numeric(series, errors="raise")
+        except (ValueError, TypeError):
+            return CheckOutcome(
+                passed=False,
+                notes=f"Cannot convert {field} to numeric values. Stopping this check.",
+                kwargs=kwargs,
+            )
+
     passed, notes = check_series_between(
-        data[field],
+        series,
         bounds[0],
         bounds[1],
         include_bounds=include_bounds,
         last_chunk=_last_chunk,
+        allow_null=allow_null,
     )
     return CheckOutcome(passed=passed, notes=notes, kwargs=kwargs)
 

@@ -135,7 +135,12 @@ def export_chunks(
     if suffix == ".json":
         df.to_json(out_path, orient="records", indent=2, force_ascii=False)
     elif suffix == ".xlsx":
-        df.to_excel(out_path, index=False)
+        with pd.ExcelWriter(
+            out_path,
+            engine="xlsxwriter",
+            engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}},
+        ) as writer:
+            df.to_excel(writer, index=False)
     elif suffix == ".parquet":
         df.to_parquet(out_path, index=False)
     return out_path

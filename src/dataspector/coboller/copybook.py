@@ -887,6 +887,11 @@ class GroupItem:
         if self.occurs == 1:
             return dtypes
 
+        if len(dtypes) * self.occurs > MAX_LAYOUT_ITEMS:
+            raise ValueError(
+                f"COBOL group {self.name!r} OCCURS expansion exceeds maximum allowed items ({MAX_LAYOUT_ITEMS})."
+            )
+
         expanded: list[dict[str, Any]] = []
         for n in range(self.occurs):
             for dtype in dtypes:
@@ -1276,6 +1281,11 @@ class ElementaryItem:
 
         if self.occurs == 1:
             return [dtype]
+
+        if self.occurs > MAX_LAYOUT_ITEMS:
+            raise ValueError(
+                f"COBOL item {self.name!r} OCCURS count {self.occurs} exceeds maximum allowed ({MAX_LAYOUT_ITEMS})."
+            )
 
         return [
             {**copy.deepcopy(dtype), "name": _occurs_name(self.name, n, self.occurs)}

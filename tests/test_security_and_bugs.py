@@ -168,3 +168,103 @@ def test_cobol_dos_bounds_and_comp3_trailing_0x0d(tmp_path: pathlib.Path) -> Non
     df = cbl.to_dataframe(dat, encoding="ascii", line_ending="lf")
     assert_that(len(df)).is_equal_to(2)
     assert_that(df["AMT"].tolist()).is_equal_to([0, 12])
+
+    # pic_to_fwf_kwargs also enforces MAX_LAYOUT_ITEMS
+    with pytest.raises(ValueError, match="exceeds maximum allowed"):
+        cbl_huge.records[0].pic_to_fwf_kwargs()
+
+
+def test_export_chunks_xlsx_disables_formula_injection(tmp_path: pathlib.Path) -> None:
+    """GenericData.convert() to .xlsx stores strings starting with '=' as plain text."""
+    csv_file = tmp_path / "payload.csv"
+    csv_file.write_text('note\n"=1+1"\n', encoding="utf-8")
+
+    out_xlsx = GenericData(csv_file).convert(tmp_path / "converted.xlsx")
+    wb = openpyxl.load_workbook(out_xlsx, data_only=False)
+    cell = wb.active["A2"]
+    assert_that(cell.data_type).is_equal_to("s")
+    assert_that(cell.value).is_equal_to("=1+1")
+
+
+def test_generic_data_repr_does_not_leak_expanded_env_vars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GenericData.__repr__ preserves ${VAR} placeholders instead of printing expanded secrets."""
+    monkeypatch.setenv("AUDIT_TEST_SECRET", "top_secret_token_999")
+    gd = GenericData("csv://${AUDIT_TEST_SECRET}")
+    assert_that(repr(gd)).does_not_contain("top_secret_token_999")
+    assert_that(repr(gd)).contains("${AUDIT_TEST_SECRET}")
+
+
+def test_record_field_is_numeric_checks_all_streamed_chunks(tmp_path: pathlib.Path) -> None:
+    """record_field_is_numeric inspects chunk 2+ when chunk 1 happens to be numeric."""
+    csv_file = tmp_path / "multichunk_numeric.csv"
+    rows = ["val"] + [str(i) for i in range(10)] + ["NOT_A_NUMBER"]
+    csv_file.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    hist = CheckeredHistory(csv_file, [("record_field_is_numeric", {"field": "val"})])
+    hist.apply_record_level_checks(chunksize=5)
+    assert_that(hist.all_passed).is_false()
+    assert_that(hist.results[0]).is_false()
+
+
+def test_between_and_contains_only_handle_nulls_cleanly(tmp_path: pathlib.Path) -> None:
+    """Range checks reject nulls by default (or allow with allow_null=True) and contains_only handles None."""
+    csv_file = tmp_path / "with_nulls.csv"
+    csv_file.write_text("num,cat\n5,A\n,\n8,B\n", encoding="utf-8")
+
+    # allow_null=False strictly rejects NaN
+    h_fail = run_checks_on_location(
+        csv_file,
+        [
+            (
+                "record_field_numeric_value_between",
+                {"field": "num", "constraint": (0, 10), "allow_null": False},
+            )
+        ],
+    )
+    assert_that(h_fail.all_passed).is_false()
+    assert_that(str(h_fail.notes[0])).contains("null")
+
+    # Default allow_null=True passes when non-null values are in range
+    h_ok = run_checks_on_location(
+        csv_file,
+        [
+            (
+                "record_field_numeric_value_between",
+                {"field": "num", "constraint": (0, 10)},
+            )
+        ],
+    )
+    assert_that(h_ok.all_passed).is_true()
+
+    # record_field_contains_only rejects nulls unless None is explicitly allowed
+    h_cat_fail = run_checks_on_location(
+        csv_file,
+        [("record_field_contains_only", {"field": "cat", "values": ["A", "B"]})],
+    )
+    assert_that(h_cat_fail.all_passed).is_false()
+    assert_that(str(h_cat_fail.notes[0])).contains("null")
+
+    h_cat_ok = run_checks_on_location(
+        csv_file,
+        [("record_field_contains_only", {"field": "cat", "values": ["A", "B", None]})],
+    )
+    assert_that(h_cat_ok.all_passed).is_true()
+
+
+def test_cli_overwrite_normalizes_missing_xlsx_extension(
+    sample_driver: pathlib.Path,
+    tmp_path: pathlib.Path,
+) -> None:
+    """dataspector --output report --overwrite true overwrites report.xlsx instead of creating _v01."""
+    base_no_ext = tmp_path / "audit_out"
+    expected_xlsx = tmp_path / "audit_out.xlsx"
+    expected_xlsx.write_text("stale", encoding="utf-8")
+
+    rc = dataspector.main(
+        ["--driver", str(sample_driver), "--output", str(base_no_ext), "--overwrite", "true"]
+    )
+    assert_that(rc).is_equal_to(0)
+    assert_that(expected_xlsx.exists()).is_true()
+    assert_that((tmp_path / "audit_out_v01.xlsx").exists()).is_false()

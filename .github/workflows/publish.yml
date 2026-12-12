@@ -29,13 +29,15 @@ on:
           - patch
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   tag-release:
     name: Compute SemVer & Create Release
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.target == 'pypi')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       released: ${{ steps.semver.outputs.released }}
       tag: ${{ steps.semver.outputs.tag }}

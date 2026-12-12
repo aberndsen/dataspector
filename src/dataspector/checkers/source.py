@@ -11,7 +11,7 @@ import pandas as pd
 
 from dataspector.checkers.utils import (
     CheckOutcome,
-    as_generic_data,
+    open_generic_data,
     requires_all_data,
     source_byte_size,
 )
@@ -185,7 +185,8 @@ def source_source_identical(
     """
     kwargs: dict[str, Any] = {"source2": source2, "shallow": shallow}
     f1 = source.path
-    f2 = as_generic_data(source2).path
+    with open_generic_data(source2) as gd2:
+        f2 = gd2.path
     if not isinstance(f1, pathlib.Path) or not isinstance(f2, pathlib.Path):
         return CheckOutcome(
             passed=False,
@@ -233,7 +234,8 @@ def source_source_roughly_same_number_of_records(
     _nrecords += len(data)
 
     if _last_chunk:
-        n2 = as_generic_data(source2).number_of_records
+        with open_generic_data(source2) as gd2:
+            n2 = gd2.number_of_records
         if _nrecords == 0 and n2 == 0:
             passed = True
             notes = "Number of records is zero."
@@ -266,7 +268,8 @@ def source_source_same_fields(source: GenericData, source2: Any) -> CheckOutcome
         Outcome detailing missing/extra columns in ``notes`` on mismatch.
     """
     f1 = list(source.columns or [])
-    f2 = list(as_generic_data(source2).columns or [])
+    with open_generic_data(source2) as gd2:
+        f2 = list(gd2.columns or [])
     same = set(f1) == set(f2)
     notes: str | None = None
     if not same:
@@ -303,7 +306,8 @@ def source_source_size_roughly_same(
         Outcome detailing relative size ratio in ``notes`` on failure.
     """
     size1 = source_byte_size(source)
-    size2 = source_byte_size(as_generic_data(source2))
+    with open_generic_data(source2) as gd2:
+        size2 = source_byte_size(gd2)
 
     if size1 == 0:
         passed = size2 == 0

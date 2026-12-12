@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import pathlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -67,12 +68,12 @@ def requires_all_data(func: _F) -> _F:
 
 
 def as_generic_data(source: Any) -> GenericData:
-    """Coerce a path, tuple, or :class:`~dataspector.core.GenericData` into :class:`~dataspector.core.GenericData`.
+    """Coerce a path, locator, or :class:`~dataspector.core.GenericData` into :class:`~dataspector.core.GenericData`.
 
     Parameters
     ----------
     source
-        File path, locator tuple, or existing :class:`~dataspector.core.GenericData` wrapper.
+        File path, locator string, or existing :class:`~dataspector.core.GenericData` wrapper.
 
     Returns
     -------
@@ -82,6 +83,32 @@ def as_generic_data(source: Any) -> GenericData:
     from dataspector.core import GenericData
 
     return source if isinstance(source, GenericData) else GenericData(source)
+
+
+@contextmanager
+def open_generic_data(source: Any) -> Generator[GenericData, None, None]:
+    """Context manager yielding a :class:`~dataspector.core.GenericData` and closing it if newly created.
+
+    Parameters
+    ----------
+    source
+        File path, locator string, or existing :class:`~dataspector.core.GenericData` wrapper.
+
+    Yields
+    ------
+    GenericData
+        Active data source wrapper.
+    """
+    from dataspector.core import GenericData
+
+    if isinstance(source, GenericData):
+        yield source
+    else:
+        gd = GenericData(source)
+        try:
+            yield gd
+        finally:
+            gd.close()
 
 
 def build_pandera_checks(spec: dict[str, Any] | list[pa.Check] | None) -> list[pa.Check]:
@@ -134,6 +161,7 @@ def check_series_between(
     upper: Any,
     include_bounds: bool = False,
     last_chunk: bool = True,
+    allow_null: bool = True,
 ) -> tuple[bool | None, str | None]:
     """Evaluate range bounds on a numeric or datetime :class:`pandas.Series`.
 
@@ -149,6 +177,8 @@ def check_series_between(
         Treat *lower* and *upper* as inclusive when ``True`` (exclusive when ``False``).
     last_chunk
         Whether this is the final chunk in a streaming check.
+    allow_null
+        When ``False`` (default), null/NaN/NaT entries fail the range check.
 
     Returns
     -------
@@ -159,25 +189,34 @@ def check_series_between(
     if series.empty:
         return (True, None) if last_chunk else (None, None)
 
+    null_mask = series.isna()
+    if not allow_null and bool(null_mask.any()):
+        bad_lines = truncate_lines(series.index[null_mask].tolist())
+        return False, f"Found null/NaN value(s) at line(s) {bad_lines}"
+
+    non_null = series.dropna()
+    if non_null.empty:
+        return (True, None) if last_chunk else (None, None)
+
     if include_bounds:
-        outside = (series < lower) | (series > upper)
+        outside = (non_null < lower) | (non_null > upper)
     else:
-        outside = (series <= lower) | (series >= upper)
+        outside = (non_null <= lower) | (non_null >= upper)
 
     if bool(outside.any()):
-        minv = series.min()
-        maxv = series.max()
+        minv = non_null.min()
+        maxv = non_null.max()
         below = minv < lower if include_bounds else minv <= lower
         above = maxv > upper if include_bounds else maxv >= upper
         if below and above:
             note = (
                 f"Found (min, max) values: ({minv}, {maxv}) "
-                f"at lines ({series.idxmin()}, {series.idxmax()})"
+                f"at lines ({non_null.idxmin()}, {non_null.idxmax()})"
             )
         elif below:
-            note = f"Found value of {minv}, below constraint {lower} at line {series.idxmin()}"
+            note = f"Found value of {minv}, below constraint {lower} at line {non_null.idxmin()}"
         else:
-            note = f"Found value of {maxv}, above constraint {upper} at line {series.idxmax()}"
+            note = f"Found value of {maxv}, above constraint {upper} at line {non_null.idxmax()}"
         return False, note
 
     return (True, None) if last_chunk else (None, None)
