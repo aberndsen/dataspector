@@ -107,9 +107,9 @@ class GenericData:
         self._delim: str | None = None
 
     def __repr__(self) -> str:
-        display_path = self.path if self.path is not None else redact_url(self._location)
+        display_loc = redact_url(self._location)
         display_engine = redact_url(self.engine) if self.engine is not None else None
-        return f"<GenericData: [{display_path}][{display_engine}][{self.table}]>"
+        return f"<GenericData: [{display_loc}][{display_engine}][{self.table}]>"
 
     def close(self) -> None:
         """Dispose any open SQLAlchemy engine pool or ``pyodbc`` connection."""

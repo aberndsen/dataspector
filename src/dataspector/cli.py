@@ -64,6 +64,8 @@ def run_dataspector(settings: DataSpectorSettings) -> int:
 
     if settings.output is not None:
         out_target = settings.output
+        if out_target.suffix.lower() != ".xlsx":
+            out_target = out_target.parent / f"{out_target.name}.xlsx"
         if settings.overwrite and out_target.exists():
             out_target.unlink()
         fout = (
