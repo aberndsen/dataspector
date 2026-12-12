@@ -195,8 +195,14 @@ def record_field_contains(
         return CheckOutcome(passed=False, notes=missing_field_note(field, data), kwargs=kwargs)
 
     col = data[field]
-    if not col.empty and bool(np.any(col.to_numpy(copy=False) == value)):
-        return CheckOutcome(passed=True, kwargs=kwargs)
+    if not col.empty:
+        matched = (
+            bool(np.any(col.to_numpy(copy=False) == value))
+            if isinstance(col.dtype, np.dtype)
+            else bool((col == value).any())
+        )
+        if matched:
+            return CheckOutcome(passed=True, kwargs=kwargs)
     if _last_chunk:
         return CheckOutcome(
             passed=False,

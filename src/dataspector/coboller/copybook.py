@@ -729,7 +729,7 @@ class Copybook:
                         yield decode_chunk_vectorized(
                             chunk_buf, n_rows, rec_len, resolved, col_names, decode_cfg
                         )
-                        chunk_buf.clear()
+                        chunk_buf = bytearray()
                         n_rows = 0
                 if n_rows > 0:
                     yield decode_chunk_vectorized(

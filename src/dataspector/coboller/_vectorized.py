@@ -161,7 +161,7 @@ def _blank_row_mask(mat: np.ndarray, blank_bytes: tuple[int, ...]) -> np.ndarray
     return mask
 
 
-def _scale_int_array(arr: np.ndarray, exponent: int) -> np.ndarray:
+def _scale_int_array(arr: np.ndarray, exponent: int) -> np.ndarray | None:
     """Apply COBOL ``10 ** exponent`` scaling to an integer NumPy array.
 
     Parameters
@@ -174,14 +174,22 @@ def _scale_int_array(arr: np.ndarray, exponent: int) -> np.ndarray:
 
     Returns
     -------
-    numpy.ndarray
-        Scaled integer array (when ``exponent >= 0``) or ``float64`` array
-        (when ``exponent < 0``).
+    numpy.ndarray or None
+        Scaled integer array (when ``exponent >= 0``), ``float64`` array
+        (when ``exponent < 0``), or ``None`` if positive scaling would overflow
+        ``int64`` (triggering arbitrary-precision scalar fallback).
     """
     if exponent == 0:
         return arr
     if exponent > 0:
-        return arr * (10**exponent)
+        if exponent > 18 or arr.dtype == np.uint64:
+            return None
+        scale = 10**exponent
+        if len(arr) > 0:
+            limit = ((1 << 63) - 1) // scale
+            if int(arr.min()) < -limit or int(arr.max()) > limit:
+                return None
+        return arr * scale
     return arr.astype(np.float64) / (10.0 ** (-exponent))
 
 
@@ -677,16 +685,21 @@ def decode_chunk_vectorized(
     buf = np.frombuffer(chunk_bytes, dtype=np.uint8, count=n_rows * rec_len).reshape(
         n_rows, rec_len
     )
-    raw_mv = memoryview(chunk_bytes)
+    raw_mv: memoryview | None = None
     columns: dict[str, Any] = {}
 
-    for col_name, rf in zip(col_names, resolved, strict=True):
-        mat = buf[:, rf.offset : rf.offset + rf.byte_length]
-        vec_col = _try_decode_field_vectorized(rf, mat, config)
-        columns[col_name] = (
-            vec_col
-            if vec_col is not None
-            else _decode_field_scalar(raw_mv, n_rows, rec_len, rf, config)
-        )
+    try:
+        for col_name, rf in zip(col_names, resolved, strict=True):
+            mat = buf[:, rf.offset : rf.offset + rf.byte_length]
+            vec_col = _try_decode_field_vectorized(rf, mat, config)
+            if vec_col is not None:
+                columns[col_name] = vec_col
+            else:
+                if raw_mv is None:
+                    raw_mv = memoryview(chunk_bytes)
+                columns[col_name] = _decode_field_scalar(raw_mv, n_rows, rec_len, rf, config)
+    finally:
+        if raw_mv is not None:
+            raw_mv.release()
 
     return pd.DataFrame(columns, copy=False)

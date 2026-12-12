@@ -70,8 +70,46 @@ def test_vectorized_comp3_and_zoned_invalid_bytes_fallback_raises(tmp_path: path
     assert_that(df_blank["AMT"].tolist()).is_equal_to([0, 0])
 
 
-def test_record_field_contains_handles_mismatched_dtype() -> None:
-    """Searching for a string in a numeric column returns False cleanly without crashing."""
-    df = pd.DataFrame({"ID": [1, 2, 3]})
-    outcome = record_field_contains(df, field="ID", value="not-an-int", _last_chunk=True)
-    assert_that(outcome.passed).is_false()
+def test_record_field_contains_handles_mismatched_and_nullable_dtypes() -> None:
+    """Contains handles mismatched types and nullable pandas ExtensionDtypes with pd.NA."""
+    df = pd.DataFrame(
+        {
+            "ID": [1, 2, 3],
+            "LABEL": pd.Series([pd.NA, "alpha", "beta"], dtype="string"),
+            "FLAG": pd.Series([pd.NA, True, False], dtype="boolean"),
+        }
+    )
+    assert_that(
+        record_field_contains(df, field="ID", value="not-an-int", _last_chunk=True).passed
+    ).is_false()
+    assert_that(
+        record_field_contains(df, field="LABEL", value="gamma", _last_chunk=True).passed
+    ).is_false()
+    assert_that(
+        record_field_contains(df, field="LABEL", value="alpha", _last_chunk=True).passed
+    ).is_true()
+    assert_that(
+        record_field_contains(df, field="FLAG", value=True, _last_chunk=True).passed
+    ).is_true()
+
+
+def test_vectorized_chunk_buffer_safety_and_positive_exponent_overflow(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Single-column native-endian chunking avoids BufferError and huge P-scaling avoids int64 overflow."""
+    import struct
+
+    # Single-column native-endian COMP-2 across multiple chunks previously triggered BufferError on clear()
+    cbl_float = Copybook.from_string("       01 REC.\n          05 VAL COMP-2.\n")
+    dat_float = tmp_path / "floats.dat"
+    dat_float.write_bytes((struct.pack("<d", 1.25) + b"\n") * 7)
+    df_float = cbl_float.to_dataframe(dat_float, chunksize=3, byteorder="little", line_ending="lf")
+    assert_that(len(df_float)).is_equal_to(7)
+    assert_that(df_float["VAL"].tolist()).is_equal_to([1.25] * 7)
+
+    # Positive P-scaling that exceeds int64 must fall back to arbitrary-precision Python int
+    cbl_big = Copybook.from_string("       01 REC.\n          05 BIG PIC 9(15)P(5).\n")
+    dat_big = tmp_path / "big_p.dat"
+    dat_big.write_bytes(b"100000000000000\n")
+    df_big = cbl_big.to_dataframe(dat_big, encoding="ascii", line_ending="lf")
+    assert_that(df_big["BIG"].iloc[0]).is_equal_to(10**19)
