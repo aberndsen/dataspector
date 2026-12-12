@@ -14,7 +14,7 @@ import pandera.pandas as pa
 from loguru import logger
 
 from dataspector._reporting import chunks_to_dataframe, export_chunks
-from dataspector.coboller._vectorized import decode_chunk_vectorized
+from dataspector.coboller._vectorized import DecodeConfig, decode_chunk_vectorized
 from dataspector.coboller.codecs import (
     bit_unpack,
     comp3_unpack,
@@ -684,36 +684,16 @@ class Copybook:
             detected_ending,
         )
 
-        def _decode_chunk(chunk_buf: bytes | bytearray, n_rows: int) -> pd.DataFrame:
-            """Decode a contiguous chunk buffer of fixed-length records.
-
-            Parameters
-            ----------
-            chunk_buf
-                Raw bytes containing *n_rows* contiguous records of length ``rec_len``.
-            n_rows
-                Number of records in *chunk_buf*.
-
-            Returns
-            -------
-            pandas.DataFrame
-                Decoded record chunk.
-            """
-            return decode_chunk_vectorized(
-                chunk_buf,
-                n_rows=n_rows,
-                rec_len=rec_len,
-                resolved=resolved,
-                col_names=col_names,
-                encoding=resolved_encoding,
-                float_format=float_format,
-                byteorder=byteorder,
-                as_decimal=as_decimal,
-                convert_compressed=convert_compressed,
-                drop_converters=drop_converters,
-                dbcs_encoding=dbcs_encoding,
-                decimal_comma=resolved_decimal_comma,
-            )
+        decode_cfg = DecodeConfig(
+            encoding=resolved_encoding,
+            float_format=float_format,
+            byteorder=byteorder,
+            as_decimal=as_decimal,
+            convert_compressed=convert_compressed,
+            drop_converters=drop_converters,
+            dbcs_encoding=dbcs_encoding,
+            decimal_comma=resolved_decimal_comma,
+        )
 
         with datpath.open("rb") as fh:
             if detected_ending == "none":
@@ -730,8 +710,9 @@ class Copybook:
                             rem,
                         )
                         block = block + pad_byte * (rec_len - rem)
-                    n_rows = len(block) // rec_len
-                    yield _decode_chunk(block, n_rows)
+                    yield decode_chunk_vectorized(
+                        block, len(block) // rec_len, rec_len, resolved, col_names, decode_cfg
+                    )
             else:
                 terminator = b"\r\n" if detected_ending == "crlf" else b"\n"
                 chunk_buf = bytearray()
@@ -742,20 +723,18 @@ class Copybook:
                         stripped = stripped.removesuffix(b"\n")
                     if not stripped:
                         continue
-                    if len(stripped) < rec_len:
-                        chunk_buf.extend(stripped)
-                        chunk_buf.extend(pad_byte * (rec_len - len(stripped)))
-                    elif len(stripped) > rec_len:
-                        chunk_buf.extend(stripped[:rec_len])
-                    else:
-                        chunk_buf.extend(stripped)
+                    chunk_buf.extend(stripped[:rec_len].ljust(rec_len, pad_byte))
                     n_rows += 1
                     if n_rows >= chunksize:
-                        yield _decode_chunk(chunk_buf, n_rows)
+                        yield decode_chunk_vectorized(
+                            chunk_buf, n_rows, rec_len, resolved, col_names, decode_cfg
+                        )
                         chunk_buf.clear()
                         n_rows = 0
                 if n_rows > 0:
-                    yield _decode_chunk(chunk_buf, n_rows)
+                    yield decode_chunk_vectorized(
+                        chunk_buf, n_rows, rec_len, resolved, col_names, decode_cfg
+                    )
 
     def count_records(
         self,

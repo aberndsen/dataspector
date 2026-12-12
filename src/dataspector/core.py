@@ -281,11 +281,7 @@ class GenericData:
                 if not df.empty:
                     nrecords = int(df["Nrecords"].iloc[0])
             elif isinstance(self.path, coboller.Copybook) and isinstance(self.engine, pathlib.Path):
-                line_ending = (
-                    self.reader_options.get("line_ending", "auto")
-                    if self.reader_options
-                    else "auto"
-                )
+                line_ending = (self.reader_options or {}).get("line_ending", "auto")
                 nrecords = self.path.count_records(self.engine, line_ending=line_ending)
             elif isinstance(self.path, coboller.Copybook) or (
                 isinstance(self.path, pathlib.Path) and self.path.exists()

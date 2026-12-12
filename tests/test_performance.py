@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import pathlib
 
+import pandas as pd
 from assertpy import assert_that
 
+from dataspector.checkers.record import record_field_contains
 from dataspector.coboller import Copybook
-from dataspector.coboller._vectorized import decode_chunk_vectorized
+from dataspector.coboller._vectorized import DecodeConfig, decode_chunk_vectorized
 from dataspector.core import GenericData
 
 
@@ -63,13 +65,13 @@ def test_vectorized_comp3_and_zoned_invalid_bytes_fallback_raises(tmp_path: path
         rec_len=2,
         resolved=resolved,
         col_names=["AMT"],
-        encoding="cp500",
-        float_format="ieee",
-        byteorder="big",
-        as_decimal=False,
-        convert_compressed=True,
-        drop_converters=False,
-        dbcs_encoding="utf-16-be",
-        decimal_comma=False,
+        config=DecodeConfig(encoding="cp500"),
     )
     assert_that(df_blank["AMT"].tolist()).is_equal_to([0, 0])
+
+
+def test_record_field_contains_handles_mismatched_dtype() -> None:
+    """Searching for a string in a numeric column returns False cleanly without crashing."""
+    df = pd.DataFrame({"ID": [1, 2, 3]})
+    outcome = record_field_contains(df, field="ID", value="not-an-int", _last_chunk=True)
+    assert_that(outcome.passed).is_false()

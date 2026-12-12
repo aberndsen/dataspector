@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any, Literal
 
@@ -46,6 +47,45 @@ _SINGLE_BYTE_ENCODINGS: frozenset[str] = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class DecodeConfig:
+    """Immutable decoding options shared across a COBOL chunk decode pass.
+
+    Attributes
+    ----------
+    encoding
+        Character encoding for ``USAGE DISPLAY`` items.
+    float_format
+        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
+    byteorder
+        Byte order for binary fields (``'big'`` or ``'little'``).
+    as_decimal
+        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
+    convert_compressed
+        Decode binary/compressed items; retain hex representation if ``False``.
+    drop_converters
+        Keep all items as raw decoded strings / hex without numeric casting.
+    dbcs_encoding
+        Character encoding for ``PIC G`` / ``DISPLAY-1`` DBCS items.
+    decimal_comma
+        Whether ``DECIMAL-POINT IS COMMA`` is active for numeric-edited fields.
+    """
+
+    encoding: str
+    float_format: Literal["ieee", "ibm"] = "ieee"
+    byteorder: Literal["big", "little"] = "big"
+    as_decimal: bool = False
+    convert_compressed: bool = True
+    drop_converters: bool = False
+    dbcs_encoding: str = "utf-16-be"
+    decimal_comma: bool = False
+
+    @property
+    def ebcdic(self) -> bool:
+        """Whether ``encoding`` is an EBCDIC code page."""
+        return is_ebcdic(self.encoding)
+
+
 @lru_cache(maxsize=32)
 def _single_byte_unicode_lut(encoding: str) -> np.ndarray | None:
     """Build a 256-entry ``uint32`` Unicode codepoint LUT for single-byte *encoding*.
@@ -62,8 +102,7 @@ def _single_byte_unicode_lut(encoding: str) -> np.ndarray | None:
         Unicode code point, or ``None`` if *encoding* is not a supported
         single-byte codec.
     """
-    norm = encoding.lower().replace("_", "-")
-    if norm not in _SINGLE_BYTE_ENCODINGS:
+    if encoding.lower().replace("_", "-") not in _SINGLE_BYTE_ENCODINGS:
         return None
     codes = np.empty(256, dtype=np.uint32)
     for b in range(256):
@@ -93,14 +132,33 @@ def _ascii_overpunch_luts() -> tuple[np.ndarray, np.ndarray]:
         digit_lut[b] = d
         sign_lut[b] = 1
     for ch, d_str in ASCII_OVERPUNCH_POS.items():
-        b = ord(ch)
-        digit_lut[b] = int(d_str)
-        sign_lut[b] = 1
+        digit_lut[ord(ch)] = int(d_str)
+        sign_lut[ord(ch)] = 1
     for ch, d_str in ASCII_OVERPUNCH_NEG.items():
-        b = ord(ch)
-        digit_lut[b] = int(d_str)
-        sign_lut[b] = -1
+        digit_lut[ord(ch)] = int(d_str)
+        sign_lut[ord(ch)] = -1
     return digit_lut, sign_lut
+
+
+def _blank_row_mask(mat: np.ndarray, blank_bytes: tuple[int, ...]) -> np.ndarray:
+    """Return a boolean mask of rows filled entirely with any single byte in *blank_bytes*.
+
+    Parameters
+    ----------
+    mat
+        2-D ``uint8`` slice of shape ``(n_rows, byte_length)``.
+    blank_bytes
+        Byte values treated as blank/zero fill (e.g., ``(0x00, 0x40, 0x20)``).
+
+    Returns
+    -------
+    numpy.ndarray
+        1-D boolean array of length ``n_rows``.
+    """
+    mask = (mat == blank_bytes[0]).all(axis=1)
+    for b in blank_bytes[1:]:
+        mask |= (mat == b).all(axis=1)
+    return mask
 
 
 def _scale_int_array(arr: np.ndarray, exponent: int) -> np.ndarray:
@@ -155,14 +213,10 @@ def _decode_binary_col(
     width = mat.shape[1]
     if width not in (1, 2, 4, 8):
         return None
-    endian = ">" if byteorder == "big" else "<"
-    kind = "i" if signed else "u"
-    dtype = np.dtype(f"{endian}{kind}{width}")
+    dtype = np.dtype(f"{'>' if byteorder == 'big' else '<'}{'i' if signed else 'u'}{width}")
     vals = np.ascontiguousarray(mat).view(dtype).ravel()
-    if width < 8 or signed:
+    if width < 8 or signed or len(vals) == 0 or int(vals.max()) < (1 << 63):
         vals = vals.astype(np.int64, copy=False)
-    elif len(vals) == 0 or int(vals.max()) < (1 << 63):
-        vals = vals.astype(np.int64)
     return _scale_int_array(vals, exponent)
 
 
@@ -188,8 +242,7 @@ def _decode_float_col(
     width = mat.shape[1]
     if width not in (4, 8):
         return None
-    endian = ">" if byteorder == "big" else "<"
-    dtype = np.dtype(f"{endian}f{width}")
+    dtype = np.dtype(f"{'>' if byteorder == 'big' else '<'}f{width}")
     return np.ascontiguousarray(mat).view(dtype).ravel().astype(np.float64, copy=False)
 
 
@@ -213,18 +266,16 @@ def _decode_comp3_col(mat: np.ndarray, exponent: int) -> np.ndarray | None:
     if n_bytes == 0 or n_bytes > 9:
         return None
 
-    is_blank = (mat == 0x00).all(axis=1) | (mat == 0x40).all(axis=1) | (mat == 0x20).all(axis=1)
+    is_blank = _blank_row_mask(mat, (0x00, 0x40, 0x20))
     hi = (mat >> 4) & 0x0F
     lo = mat & 0x0F
     sign_nibble = lo[:, -1]
 
     non_blank = ~is_blank
-    if bool(non_blank.any()):
-        if bool((hi[non_blank] > 9).any()):
+    if non_blank.any():
+        if (hi[non_blank] > 9).any() or (sign_nibble[non_blank] < 0x0A).any():
             return None
-        if n_bytes > 1 and bool((lo[non_blank, :-1] > 9).any()):
-            return None
-        if bool((sign_nibble[non_blank] < 0x0A).any()):
+        if n_bytes > 1 and (lo[non_blank, :-1] > 9).any():
             return None
 
     acc = np.zeros(n_rows, dtype=np.int64)
@@ -232,11 +283,9 @@ def _decode_comp3_col(mat: np.ndarray, exponent: int) -> np.ndarray | None:
         acc = acc * 100 + hi[:, col_idx].astype(np.int64) * 10 + lo[:, col_idx].astype(np.int64)
     acc = acc * 10 + hi[:, -1].astype(np.int64)
 
-    neg = (sign_nibble == 0x0D) | (sign_nibble == 0x0B)
-    acc = np.where(neg, -acc, acc)
-    if bool(is_blank.any()):
+    acc = np.where((sign_nibble == 0x0D) | (sign_nibble == 0x0B), -acc, acc)
+    if is_blank.any():
         acc = np.where(is_blank, 0, acc)
-
     return _scale_int_array(acc, exponent)
 
 
@@ -260,23 +309,20 @@ def _decode_comp6_col(mat: np.ndarray, exponent: int) -> np.ndarray | None:
     if n_bytes == 0 or n_bytes > 9:
         return None
 
-    is_blank = (mat == 0x00).all(axis=1) | (mat == 0x40).all(axis=1) | (mat == 0x20).all(axis=1)
+    is_blank = _blank_row_mask(mat, (0x00, 0x40, 0x20))
     hi = (mat >> 4) & 0x0F
     lo = mat & 0x0F
 
     non_blank = ~is_blank
-    if bool(non_blank.any()) and (
-        bool((hi[non_blank] > 9).any()) or bool((lo[non_blank] > 9).any())
-    ):
+    if non_blank.any() and ((hi[non_blank] > 9).any() or (lo[non_blank] > 9).any()):
         return None
 
     acc = np.zeros(n_rows, dtype=np.int64)
     for col_idx in range(n_bytes):
         acc = acc * 100 + hi[:, col_idx].astype(np.int64) * 10 + lo[:, col_idx].astype(np.int64)
 
-    if bool(is_blank.any()):
+    if is_blank.any():
         acc = np.where(is_blank, 0, acc)
-
     return _scale_int_array(acc, exponent)
 
 
@@ -311,21 +357,16 @@ def _decode_ebcdic_zoned_col(
     if signed and sign_mode in (SignMode.LEADING_SEPARATE, SignMode.TRAILING_SEPARATE):
         return None
 
-    is_blank = (mat == 0x00).all(axis=1) | (mat == 0x40).all(axis=1)
+    is_blank = _blank_row_mask(mat, (0x00, 0x40))
+    sign_idx = 0 if sign_mode is SignMode.LEADING_OVERPUNCH else n_bytes - 1
+
     non_blank = ~is_blank
-    if bool(non_blank.any()):
+    if non_blank.any():
         nb = mat[non_blank]
-        # Fall back to scalar if embedded EBCDIC spaces exist in non-blank rows
-        if bool((nb == 0x40).any()):
+        if (nb == 0x40).any() or ((nb & 0x0F) > 9).any():
             return None
-        digits_nb = nb & 0x0F
-        if bool((digits_nb > 9).any()):
+        if signed and (((nb[:, sign_idx] >> 4) & 0x0F) < 0x0A).any():
             return None
-        if signed:
-            sign_idx = 0 if sign_mode is SignMode.LEADING_OVERPUNCH else n_bytes - 1
-            zones_nb = (nb[:, sign_idx] >> 4) & 0x0F
-            if bool((zones_nb < 0x0A).any()):
-                return None
 
     digits = (mat & 0x0F).astype(np.int64)
     acc = np.zeros(n_rows, dtype=np.int64)
@@ -333,14 +374,10 @@ def _decode_ebcdic_zoned_col(
         acc = acc * 10 + digits[:, col_idx]
 
     if signed:
-        sign_idx = 0 if sign_mode is SignMode.LEADING_OVERPUNCH else n_bytes - 1
         zones = (mat[:, sign_idx] >> 4) & 0x0F
-        neg = (zones == 0x0D) | (zones == 0x0B)
-        acc = np.where(neg, -acc, acc)
-
-    if bool(is_blank.any()):
+        acc = np.where((zones == 0x0D) | (zones == 0x0B), -acc, acc)
+    if is_blank.any():
         acc = np.where(is_blank, 0, acc)
-
     return _scale_int_array(acc, exponent)
 
 
@@ -375,44 +412,36 @@ def _decode_ascii_zoned_col(
     if signed and sign_mode in (SignMode.LEADING_SEPARATE, SignMode.TRAILING_SEPARATE):
         return None
 
-    is_blank = (mat == 0x00).all(axis=1) | (mat == 0x20).all(axis=1)
-    digit_lut, sign_lut = _ascii_overpunch_luts()
-
+    is_blank = _blank_row_mask(mat, (0x00, 0x20))
     non_blank = ~is_blank
-    if not bool(non_blank.any()):
+    if not non_blank.any():
         return _scale_int_array(np.zeros(n_rows, dtype=np.int64), exponent)
 
-    if signed:
-        sign_idx = 0 if sign_mode is SignMode.LEADING_OVERPUNCH else n_bytes - 1
-        nb = mat[non_blank]
-        # Non-sign positions must be pure ASCII '0'..'9'
-        for col_idx in range(n_bytes):
-            if col_idx == sign_idx:
-                if bool((digit_lut[nb[:, col_idx]] < 0).any()):
-                    return None
-            else:
-                col_b = nb[:, col_idx]
-                if bool(((col_b < 0x30) | (col_b > 0x39)).any()):
-                    return None
-        acc = np.zeros(n_rows, dtype=np.int64)
-        for col_idx in range(n_bytes):
-            if col_idx == sign_idx:
-                acc = acc * 10 + digit_lut[mat[:, col_idx]].astype(np.int64)
-            else:
-                acc = acc * 10 + (mat[:, col_idx].astype(np.int64) - 0x30)
-        neg = sign_lut[mat[:, sign_idx]] < 0
-        acc = np.where(neg, -acc, acc)
-    else:
-        nb = mat[non_blank]
-        if bool(((nb < 0x30) | (nb > 0x39)).any()):
+    digit_lut, sign_lut = _ascii_overpunch_luts()
+    sign_idx = (0 if sign_mode is SignMode.LEADING_OVERPUNCH else n_bytes - 1) if signed else -1
+    nb = mat[non_blank]
+
+    for col_idx in range(n_bytes):
+        col_b = nb[:, col_idx]
+        if col_idx == sign_idx:
+            if (digit_lut[col_b] < 0).any():
+                return None
+        elif ((col_b < 0x30) | (col_b > 0x39)).any():
             return None
-        acc = np.zeros(n_rows, dtype=np.int64)
-        for col_idx in range(n_bytes):
-            acc = acc * 10 + (mat[:, col_idx].astype(np.int64) - 0x30)
 
-    if bool(is_blank.any()):
+    acc = np.zeros(n_rows, dtype=np.int64)
+    for col_idx in range(n_bytes):
+        col_digits = (
+            digit_lut[mat[:, col_idx]].astype(np.int64)
+            if col_idx == sign_idx
+            else mat[:, col_idx].astype(np.int64) - 0x30
+        )
+        acc = acc * 10 + col_digits
+
+    if signed:
+        acc = np.where(sign_lut[mat[:, sign_idx]] < 0, -acc, acc)
+    if is_blank.any():
         acc = np.where(is_blank, 0, acc)
-
     return _scale_int_array(acc, exponent)
 
 
@@ -439,15 +468,13 @@ def _decode_text_col(mat: np.ndarray, encoding: str) -> np.ndarray | None:
     if lut is None:
         return None
     u32 = np.ascontiguousarray(lut[mat])
-    str_arr = u32.view(f"<U{width}").ravel()
-    return np.char.rstrip(str_arr)
+    return np.char.rstrip(u32.view(f"<U{width}").ravel())
 
 
 def _decode_binary_field_vectorized(
     field: Any,
     mat: np.ndarray,
-    float_format: Literal["ieee", "ibm"],
-    byteorder: Literal["big", "little"],
+    config: DecodeConfig,
 ) -> np.ndarray | None:
     """Dispatch a binary COBOL field to its matching vectorized NumPy decoder.
 
@@ -457,10 +484,8 @@ def _decode_binary_field_vectorized(
         Elementary COBOL item with ``field.is_binary`` equal to ``True``.
     mat
         2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for one field.
-    float_format
-        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
-    byteorder
-        Byte order for binary fields (``'big'`` or ``'little'``).
+    config
+        Active chunk decoding configuration.
 
     Returns
     -------
@@ -473,24 +498,23 @@ def _decode_binary_field_vectorized(
     if usage is Usage.COMP_6:
         return _decode_comp6_col(mat, field.exponent)
     if usage in (Usage.COMP, Usage.COMP_5, Usage.COMP_X) or usage in FIXED_BINARY_SIZES:
-        return _decode_binary_col(mat, field.signed, byteorder, field.exponent)
-    if (usage in (Usage.COMP_1, Usage.COMP_2) and float_format == "ieee") or usage in (
+        return _decode_binary_col(mat, field.signed, config.byteorder, field.exponent)
+    if (usage in (Usage.COMP_1, Usage.COMP_2) and config.float_format == "ieee") or usage in (
         Usage.FLOAT_SHORT,
         Usage.FLOAT_LONG,
     ):
-        return _decode_float_col(mat, byteorder)
+        return _decode_float_col(mat, config.byteorder)
     if usage in (Usage.POINTER, Usage.PROCEDURE_POINTER, Usage.FUNCTION_POINTER):
-        return _decode_binary_col(mat, False, byteorder, 0)
+        return _decode_binary_col(mat, False, config.byteorder, 0)
     if usage is Usage.INDEX:
-        return _decode_binary_col(mat, True, byteorder, 0)
+        return _decode_binary_col(mat, True, config.byteorder, 0)
     return None
 
 
 def _decode_display_field_vectorized(
     field: Any,
     mat: np.ndarray,
-    encoding: str,
-    ebcdic: bool,
+    config: DecodeConfig,
 ) -> np.ndarray | None:
     """Dispatch a ``USAGE DISPLAY`` COBOL field to its vectorized NumPy decoder.
 
@@ -500,10 +524,8 @@ def _decode_display_field_vectorized(
         Non-binary elementary COBOL item.
     mat
         2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for one field.
-    encoding
-        Character encoding for ``USAGE DISPLAY`` items.
-    ebcdic
-        Whether *encoding* is an EBCDIC code page.
+    config
+        Active chunk decoding configuration.
 
     Returns
     -------
@@ -512,11 +534,11 @@ def _decode_display_field_vectorized(
     """
     kind = field.kind
     if kind in (DataCategory.ALPHANUMERIC, DataCategory.ALPHABETIC):
-        return _decode_text_col(mat, encoding)
+        return _decode_text_col(mat, config.encoding)
     if kind in (DataCategory.INTEGER, DataCategory.DECIMAL):
-        if ebcdic:
+        if config.ebcdic:
             return _decode_ebcdic_zoned_col(mat, field.signed, field.sign_mode, field.exponent)
-        if encoding.lower() in ("ascii", "utf-8", "utf8", "latin-1", "latin1"):
+        if config.encoding.lower() in ("ascii", "utf-8", "utf8", "latin-1", "latin1"):
             return _decode_ascii_zoned_col(mat, field.signed, field.sign_mode, field.exponent)
     return None
 
@@ -524,13 +546,7 @@ def _decode_display_field_vectorized(
 def _try_decode_field_vectorized(
     rf: Any,
     mat: np.ndarray,
-    encoding: str,
-    ebcdic: bool,
-    float_format: Literal["ieee", "ibm"],
-    byteorder: Literal["big", "little"],
-    as_decimal: bool,
-    convert_compressed: bool,
-    drop_converters: bool,
+    config: DecodeConfig,
 ) -> np.ndarray | None:
     """Attempt vectorized decoding for a single resolved COBOL field.
 
@@ -540,20 +556,8 @@ def _try_decode_field_vectorized(
         Resolved field layout entry containing ``field`` and ``is_redefines``.
     mat
         2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for the field.
-    encoding
-        Character encoding for ``USAGE DISPLAY`` items.
-    ebcdic
-        Whether *encoding* is an EBCDIC code page.
-    float_format
-        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
-    byteorder
-        Byte order for binary fields (``'big'`` or ``'little'``).
-    as_decimal
-        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
-    convert_compressed
-        Decode binary/compressed items; retain hex representation if ``False``.
-    drop_converters
-        Keep all items as raw decoded strings / hex without numeric casting.
+    config
+        Active chunk decoding configuration.
 
     Returns
     -------
@@ -563,15 +567,15 @@ def _try_decode_field_vectorized(
     if rf.is_redefines:
         return None
     field = rf.field
-    if drop_converters:
-        return None if field.is_binary else _decode_text_col(mat, encoding)
-    if as_decimal:
+    if config.drop_converters:
+        return None if field.is_binary else _decode_text_col(mat, config.encoding)
+    if config.as_decimal:
         return None
     if field.is_binary:
-        if not convert_compressed:
+        if not config.convert_compressed:
             return None
-        return _decode_binary_field_vectorized(field, mat, float_format, byteorder)
-    return _decode_display_field_vectorized(field, mat, encoding, ebcdic)
+        return _decode_binary_field_vectorized(field, mat, config)
+    return _decode_display_field_vectorized(field, mat, config)
 
 
 def _decode_field_scalar(
@@ -579,14 +583,7 @@ def _decode_field_scalar(
     n_rows: int,
     rec_len: int,
     rf: Any,
-    encoding: str,
-    float_format: Literal["ieee", "ibm"],
-    byteorder: Literal["big", "little"],
-    as_decimal: bool,
-    convert_compressed: bool,
-    drop_converters: bool,
-    dbcs_encoding: str,
-    decimal_comma: bool,
+    config: DecodeConfig,
 ) -> list[Any]:
     """Decode one column row-by-row via :meth:`ElementaryItem.decode_bytes`.
 
@@ -604,22 +601,8 @@ def _decode_field_scalar(
     rf
         Resolved field layout entry containing ``field``, ``offset``,
         ``byte_length``, and ``is_redefines``.
-    encoding
-        Character encoding for ``USAGE DISPLAY`` items.
-    float_format
-        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
-    byteorder
-        Byte order for binary fields (``'big'`` or ``'little'``).
-    as_decimal
-        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
-    convert_compressed
-        Decode binary/compressed items; retain hex representation if ``False``.
-    drop_converters
-        Keep all items as raw decoded strings / hex without numeric casting.
-    dbcs_encoding
-        Character encoding for ``PIC G`` / ``DISPLAY-1`` DBCS items.
-    decimal_comma
-        Whether ``DECIMAL-POINT IS COMMA`` is active for numeric-edited fields.
+    config
+        Active chunk decoding configuration.
 
     Returns
     -------
@@ -637,14 +620,14 @@ def _decode_field_scalar(
             vals.append(
                 field.decode_bytes(
                     raw_slice,
-                    encoding=encoding,
-                    float_format=float_format,
-                    byteorder=byteorder,
-                    as_decimal=as_decimal,
-                    convert_compressed=convert_compressed,
-                    drop_converters=drop_converters,
-                    dbcs_encoding=dbcs_encoding,
-                    decimal_comma=decimal_comma,
+                    encoding=config.encoding,
+                    float_format=config.float_format,
+                    byteorder=config.byteorder,
+                    as_decimal=config.as_decimal,
+                    convert_compressed=config.convert_compressed,
+                    drop_converters=config.drop_converters,
+                    dbcs_encoding=config.dbcs_encoding,
+                    decimal_comma=config.decimal_comma,
                 )
             )
         except ValueError:
@@ -661,14 +644,7 @@ def decode_chunk_vectorized(
     rec_len: int,
     resolved: list[Any],
     col_names: list[str],
-    encoding: str,
-    float_format: Literal["ieee", "ibm"],
-    byteorder: Literal["big", "little"],
-    as_decimal: bool,
-    convert_compressed: bool,
-    drop_converters: bool,
-    dbcs_encoding: str,
-    decimal_comma: bool,
+    config: DecodeConfig,
 ) -> pd.DataFrame:
     """Decode *n_rows* contiguous fixed-length COBOL records into a :class:`pandas.DataFrame`.
 
@@ -690,22 +666,8 @@ def decode_chunk_vectorized(
         Resolved field layout entries from :meth:`~dataspector.coboller.copybook.Copybook.layout`.
     col_names
         Deduplicated output column names aligned with *resolved*.
-    encoding
-        Character encoding for ``USAGE DISPLAY`` items.
-    float_format
-        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
-    byteorder
-        Byte order for binary fields (``'big'`` or ``'little'``).
-    as_decimal
-        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
-    convert_compressed
-        Decode binary/compressed items; retain hex representation if ``False``.
-    drop_converters
-        Keep all items as raw decoded strings / hex without numeric casting.
-    dbcs_encoding
-        Character encoding for ``PIC G`` / ``DISPLAY-1`` DBCS items.
-    decimal_comma
-        Whether ``DECIMAL-POINT IS COMMA`` is active for numeric-edited fields.
+    config
+        Active chunk decoding configuration.
 
     Returns
     -------
@@ -716,38 +678,15 @@ def decode_chunk_vectorized(
         n_rows, rec_len
     )
     raw_mv = memoryview(chunk_bytes)
-    ebcdic = is_ebcdic(encoding)
     columns: dict[str, Any] = {}
 
     for col_name, rf in zip(col_names, resolved, strict=True):
         mat = buf[:, rf.offset : rf.offset + rf.byte_length]
-        vec_col = _try_decode_field_vectorized(
-            rf,
-            mat,
-            encoding=encoding,
-            ebcdic=ebcdic,
-            float_format=float_format,
-            byteorder=byteorder,
-            as_decimal=as_decimal,
-            convert_compressed=convert_compressed,
-            drop_converters=drop_converters,
+        vec_col = _try_decode_field_vectorized(rf, mat, config)
+        columns[col_name] = (
+            vec_col
+            if vec_col is not None
+            else _decode_field_scalar(raw_mv, n_rows, rec_len, rf, config)
         )
-        if vec_col is not None:
-            columns[col_name] = vec_col
-        else:
-            columns[col_name] = _decode_field_scalar(
-                raw_mv,
-                n_rows=n_rows,
-                rec_len=rec_len,
-                rf=rf,
-                encoding=encoding,
-                float_format=float_format,
-                byteorder=byteorder,
-                as_decimal=as_decimal,
-                convert_compressed=convert_compressed,
-                drop_converters=drop_converters,
-                dbcs_encoding=dbcs_encoding,
-                decimal_comma=decimal_comma,
-            )
 
     return pd.DataFrame(columns, copy=False)
