@@ -443,6 +443,218 @@ def _decode_text_col(mat: np.ndarray, encoding: str) -> np.ndarray | None:
     return np.char.rstrip(str_arr)
 
 
+def _decode_binary_field_vectorized(
+    field: Any,
+    mat: np.ndarray,
+    float_format: Literal["ieee", "ibm"],
+    byteorder: Literal["big", "little"],
+) -> np.ndarray | None:
+    """Dispatch a binary COBOL field to its matching vectorized NumPy decoder.
+
+    Parameters
+    ----------
+    field
+        Elementary COBOL item with ``field.is_binary`` equal to ``True``.
+    mat
+        2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for one field.
+    float_format
+        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
+    byteorder
+        Byte order for binary fields (``'big'`` or ``'little'``).
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Decoded 1-D column array, or ``None`` if the field requires scalar decoding.
+    """
+    usage = field.usage
+    if usage is Usage.COMP_3:
+        return _decode_comp3_col(mat, field.exponent)
+    if usage is Usage.COMP_6:
+        return _decode_comp6_col(mat, field.exponent)
+    if usage in (Usage.COMP, Usage.COMP_5, Usage.COMP_X) or usage in FIXED_BINARY_SIZES:
+        return _decode_binary_col(mat, field.signed, byteorder, field.exponent)
+    if (usage in (Usage.COMP_1, Usage.COMP_2) and float_format == "ieee") or usage in (
+        Usage.FLOAT_SHORT,
+        Usage.FLOAT_LONG,
+    ):
+        return _decode_float_col(mat, byteorder)
+    if usage in (Usage.POINTER, Usage.PROCEDURE_POINTER, Usage.FUNCTION_POINTER):
+        return _decode_binary_col(mat, False, byteorder, 0)
+    if usage is Usage.INDEX:
+        return _decode_binary_col(mat, True, byteorder, 0)
+    return None
+
+
+def _decode_display_field_vectorized(
+    field: Any,
+    mat: np.ndarray,
+    encoding: str,
+    ebcdic: bool,
+) -> np.ndarray | None:
+    """Dispatch a ``USAGE DISPLAY`` COBOL field to its vectorized NumPy decoder.
+
+    Parameters
+    ----------
+    field
+        Non-binary elementary COBOL item.
+    mat
+        2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for one field.
+    encoding
+        Character encoding for ``USAGE DISPLAY`` items.
+    ebcdic
+        Whether *encoding* is an EBCDIC code page.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Decoded 1-D column array, or ``None`` if the field requires scalar decoding.
+    """
+    kind = field.kind
+    if kind in (DataCategory.ALPHANUMERIC, DataCategory.ALPHABETIC):
+        return _decode_text_col(mat, encoding)
+    if kind in (DataCategory.INTEGER, DataCategory.DECIMAL):
+        if ebcdic:
+            return _decode_ebcdic_zoned_col(mat, field.signed, field.sign_mode, field.exponent)
+        if encoding.lower() in ("ascii", "utf-8", "utf8", "latin-1", "latin1"):
+            return _decode_ascii_zoned_col(mat, field.signed, field.sign_mode, field.exponent)
+    return None
+
+
+def _try_decode_field_vectorized(
+    rf: Any,
+    mat: np.ndarray,
+    encoding: str,
+    ebcdic: bool,
+    float_format: Literal["ieee", "ibm"],
+    byteorder: Literal["big", "little"],
+    as_decimal: bool,
+    convert_compressed: bool,
+    drop_converters: bool,
+) -> np.ndarray | None:
+    """Attempt vectorized decoding for a single resolved COBOL field.
+
+    Parameters
+    ----------
+    rf
+        Resolved field layout entry containing ``field`` and ``is_redefines``.
+    mat
+        2-D ``uint8`` slice of shape ``(n_rows, byte_length)`` for the field.
+    encoding
+        Character encoding for ``USAGE DISPLAY`` items.
+    ebcdic
+        Whether *encoding* is an EBCDIC code page.
+    float_format
+        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
+    byteorder
+        Byte order for binary fields (``'big'`` or ``'little'``).
+    as_decimal
+        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
+    convert_compressed
+        Decode binary/compressed items; retain hex representation if ``False``.
+    drop_converters
+        Keep all items as raw decoded strings / hex without numeric casting.
+
+    Returns
+    -------
+    numpy.ndarray or None
+        Decoded 1-D column array, or ``None`` when scalar fallback is needed.
+    """
+    if rf.is_redefines:
+        return None
+    field = rf.field
+    if drop_converters:
+        return None if field.is_binary else _decode_text_col(mat, encoding)
+    if as_decimal:
+        return None
+    if field.is_binary:
+        if not convert_compressed:
+            return None
+        return _decode_binary_field_vectorized(field, mat, float_format, byteorder)
+    return _decode_display_field_vectorized(field, mat, encoding, ebcdic)
+
+
+def _decode_field_scalar(
+    raw_mv: memoryview,
+    n_rows: int,
+    rec_len: int,
+    rf: Any,
+    encoding: str,
+    float_format: Literal["ieee", "ibm"],
+    byteorder: Literal["big", "little"],
+    as_decimal: bool,
+    convert_compressed: bool,
+    drop_converters: bool,
+    dbcs_encoding: str,
+    decimal_comma: bool,
+) -> list[Any]:
+    """Decode one column row-by-row via :meth:`ElementaryItem.decode_bytes`.
+
+    Used as the fallback for exotic types, ``as_decimal=True``, ``REDEFINES``
+    overlays (which yield ``None`` on ``ValueError``), or malformed numeric bytes.
+
+    Parameters
+    ----------
+    raw_mv
+        Memory view over the contiguous raw chunk bytes.
+    n_rows
+        Number of fixed-length records in the chunk.
+    rec_len
+        Fixed byte length of each COBOL record.
+    rf
+        Resolved field layout entry containing ``field``, ``offset``,
+        ``byte_length``, and ``is_redefines``.
+    encoding
+        Character encoding for ``USAGE DISPLAY`` items.
+    float_format
+        Floating-point representation for ``COMP-1``/``COMP-2`` (``'ieee'`` or ``'ibm'``).
+    byteorder
+        Byte order for binary fields (``'big'`` or ``'little'``).
+    as_decimal
+        Preserve exact precision with :class:`decimal.Decimal` for fixed-point numbers.
+    convert_compressed
+        Decode binary/compressed items; retain hex representation if ``False``.
+    drop_converters
+        Keep all items as raw decoded strings / hex without numeric casting.
+    dbcs_encoding
+        Character encoding for ``PIC G`` / ``DISPLAY-1`` DBCS items.
+    decimal_comma
+        Whether ``DECIMAL-POINT IS COMMA`` is active for numeric-edited fields.
+
+    Returns
+    -------
+    list[Any]
+        Decoded scalar values for all *n_rows* records.
+    """
+    field = rf.field
+    start = rf.offset
+    end = rf.offset + rf.byte_length
+    vals: list[Any] = []
+    for r in range(n_rows):
+        base = r * rec_len
+        raw_slice = bytes(raw_mv[base + start : base + end])
+        try:
+            vals.append(
+                field.decode_bytes(
+                    raw_slice,
+                    encoding=encoding,
+                    float_format=float_format,
+                    byteorder=byteorder,
+                    as_decimal=as_decimal,
+                    convert_compressed=convert_compressed,
+                    drop_converters=drop_converters,
+                    dbcs_encoding=dbcs_encoding,
+                    decimal_comma=decimal_comma,
+                )
+            )
+        except ValueError:
+            if rf.is_redefines:
+                vals.append(None)
+            else:
+                raise
+    return vals
+
+
 def decode_chunk_vectorized(
     chunk_bytes: bytes | bytearray | memoryview,
     n_rows: int,
@@ -503,84 +715,39 @@ def decode_chunk_vectorized(
     buf = np.frombuffer(chunk_bytes, dtype=np.uint8, count=n_rows * rec_len).reshape(
         n_rows, rec_len
     )
+    raw_mv = memoryview(chunk_bytes)
     ebcdic = is_ebcdic(encoding)
     columns: dict[str, Any] = {}
 
     for col_name, rf in zip(col_names, resolved, strict=True):
-        field = rf.field
         mat = buf[:, rf.offset : rf.offset + rf.byte_length]
-        vec_col: np.ndarray | None = None
-
-        if not drop_converters and not as_decimal and not rf.is_redefines:
-            usage = field.usage
-            if field.is_binary:
-                if convert_compressed:
-                    if usage is Usage.COMP_3:
-                        vec_col = _decode_comp3_col(mat, field.exponent)
-                    elif usage is Usage.COMP_6:
-                        vec_col = _decode_comp6_col(mat, field.exponent)
-                    elif usage in (Usage.COMP, Usage.COMP_5, Usage.COMP_X) or (
-                        usage in FIXED_BINARY_SIZES
-                    ):
-                        vec_col = _decode_binary_col(mat, field.signed, byteorder, field.exponent)
-                    elif (usage in (Usage.COMP_1, Usage.COMP_2) and float_format == "ieee") or (
-                        usage in (Usage.FLOAT_SHORT, Usage.FLOAT_LONG)
-                    ):
-                        vec_col = _decode_float_col(mat, byteorder)
-                    elif usage in (
-                        Usage.POINTER,
-                        Usage.PROCEDURE_POINTER,
-                        Usage.FUNCTION_POINTER,
-                    ):
-                        vec_col = _decode_binary_col(mat, False, byteorder, 0)
-                    elif usage is Usage.INDEX:
-                        vec_col = _decode_binary_col(mat, True, byteorder, 0)
-            else:
-                kind = field.kind
-                if kind in (DataCategory.ALPHANUMERIC, DataCategory.ALPHABETIC):
-                    vec_col = _decode_text_col(mat, encoding)
-                elif kind in (DataCategory.INTEGER, DataCategory.DECIMAL):
-                    if ebcdic:
-                        vec_col = _decode_ebcdic_zoned_col(
-                            mat, field.signed, field.sign_mode, field.exponent
-                        )
-                    elif encoding.lower() in ("ascii", "utf-8", "utf8", "latin-1", "latin1"):
-                        vec_col = _decode_ascii_zoned_col(
-                            mat, field.signed, field.sign_mode, field.exponent
-                        )
-        elif drop_converters and not field.is_binary and not rf.is_redefines:
-            vec_col = _decode_text_col(mat, encoding)
-
+        vec_col = _try_decode_field_vectorized(
+            rf,
+            mat,
+            encoding=encoding,
+            ebcdic=ebcdic,
+            float_format=float_format,
+            byteorder=byteorder,
+            as_decimal=as_decimal,
+            convert_compressed=convert_compressed,
+            drop_converters=drop_converters,
+        )
         if vec_col is not None:
             columns[col_name] = vec_col
         else:
-            # Scalar fallback for exotic types, REDEFINES error-tolerant fields, >18-digit decimals, etc.
-            raw_mv = memoryview(chunk_bytes)
-            start = rf.offset
-            end = rf.offset + rf.byte_length
-            vals: list[Any] = []
-            for r in range(n_rows):
-                base = r * rec_len
-                raw_slice = bytes(raw_mv[base + start : base + end])
-                try:
-                    vals.append(
-                        field.decode_bytes(
-                            raw_slice,
-                            encoding=encoding,
-                            float_format=float_format,
-                            byteorder=byteorder,
-                            as_decimal=as_decimal,
-                            convert_compressed=convert_compressed,
-                            drop_converters=drop_converters,
-                            dbcs_encoding=dbcs_encoding,
-                            decimal_comma=decimal_comma,
-                        )
-                    )
-                except ValueError:
-                    if rf.is_redefines:
-                        vals.append(None)
-                    else:
-                        raise
-            columns[col_name] = vals
+            columns[col_name] = _decode_field_scalar(
+                raw_mv,
+                n_rows=n_rows,
+                rec_len=rec_len,
+                rf=rf,
+                encoding=encoding,
+                float_format=float_format,
+                byteorder=byteorder,
+                as_decimal=as_decimal,
+                convert_compressed=convert_compressed,
+                drop_converters=drop_converters,
+                dbcs_encoding=dbcs_encoding,
+                decimal_comma=decimal_comma,
+            )
 
     return pd.DataFrame(columns, copy=False)
